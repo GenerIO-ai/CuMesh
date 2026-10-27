@@ -904,7 +904,10 @@ class CuMesh:
         
     def fill_holes(self, max_hole_perimeter: float=3e-2):
         """
-        Fill holes in the mesh.
+        Fill supported boundary loops while preserving existing face winding.
+
+        Loops with ambiguous topology or inconsistent boundary directions are
+        skipped. New faces form a fan about the average boundary-edge midpoint.
 
         Args:
             max_hole_perimeter: the maximum perimeter of a hole to fill.

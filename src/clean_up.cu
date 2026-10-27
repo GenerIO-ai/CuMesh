@@ -2,6 +2,7 @@
 #include "dtypes.cuh"
 #include "shared.h"
 #include <cub/cub.cuh>
+#include <math_constants.h>
 
 
 namespace cumesh {
@@ -370,20 +371,79 @@ void CuMesh::remove_degenerate_faces(float abs_thresh, float rel_thresh) {
 }
 
 
+// Edge keys are undirected. Recover the direction from the sole incident
+// existing face instead of interpreting the sorted endpoints as a winding.
+struct BoundaryEdgeDirection {
+    const uint64_t* edges;
+    const int3* faces;
+    const int* edge2face_cnt;
+    const int* vert2face;
+    const int* vert2face_offset;
+
+    __device__ int2 operator()(int eid) const {
+        const uint64_t edge = edges[eid];
+        const int e0 = int(edge >> 32);
+        const int e1 = int(edge & 0xFFFFFFFF);
+        const int2 invalid = make_int2(-1, -1);
+        if (e0 == e1 || edge2face_cnt[eid] != 1) return invalid;
+
+        // Search vertex-face adjacency so a missing, repeated or degenerate
+        // incident face is rejected explicitly, without choosing a first face.
+        int2 direction = invalid;
+        for (int i = vert2face_offset[e0]; i < vert2face_offset[e0 + 1]; ++i) {
+            const int3 face = faces[vert2face[i]];
+            if (face.x != e1 && face.y != e1 && face.z != e1) continue;
+            if (direction.x >= 0 || face.x == face.y || face.y == face.z || face.z == face.x) {
+                return invalid;
+            }
+            const bool forward = (face.x == e0 && face.y == e1) ||
+                                 (face.y == e0 && face.z == e1) ||
+                                 (face.z == e0 && face.x == e1);
+            direction = forward ? make_int2(e0, e1) : make_int2(e1, e0);
+        }
+        return direction;
+    }
+};
+
+
 static __global__ void compute_loop_boundary_lengths(
     const float3* vertices,
-    const uint64_t* edges,
+    const BoundaryEdgeDirection boundary_direction,
+    const int* boundaries,
+    const int* vert2bound,
+    const int* vert2bound_offset,
+    const uint8_t* vert_is_manifold,
     const int* loop_boundaries,
     const size_t E,
     float* loop_boundary_lengths
 ) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= E) return;
-    uint64_t edge = edges[loop_boundaries[tid]];
-    int e0 = int(edge & 0xFFFFFFFF);
-    int e1 = int(edge >> 32);
-    Vec3f v0 = Vec3f(vertices[e0]);
-    Vec3f v1 = Vec3f(vertices[e1]);
+    const int eid = loop_boundaries[tid];
+    const int2 direction = boundary_direction(eid);
+
+    // An infinite contribution excludes the entire unsupported loop in the
+    // segmented perimeter sum, including when max_hole_perimeter is infinity.
+    loop_boundary_lengths[tid] = CUDART_INF_F;
+    if (direction.x < 0) return;
+    const int endpoints[2] = {direction.x, direction.y};
+    for (int endpoint = 0; endpoint < 2; ++endpoint) {
+        const int vid = endpoints[endpoint];
+        const int begin = vert2bound_offset[vid];
+        if (!vert_is_manifold[vid] || vert2bound_offset[vid + 1] - begin != 2) return;
+        const int b0 = boundaries[vert2bound[begin]];
+        const int b1 = boundaries[vert2bound[begin + 1]];
+        const int other = b0 == eid ? b1 : (b1 == eid ? b0 : -1);
+        if (other < 0 || other == eid) return;
+        const int2 neighbor = boundary_direction(other);
+        if (neighbor.x < 0) return;
+        // Each vertex must have one incoming and one outgoing boundary edge.
+        // Otherwise a fan cannot orient both the shared and radial edges.
+        if (endpoint == 0 ? neighbor.y != vid : neighbor.x != vid) return;
+    }
+
+    Vec3f v0 = Vec3f(vertices[direction.x]);
+    Vec3f v1 = Vec3f(vertices[direction.y]);
     loop_boundary_lengths[tid] = (v1 - v0).norm();
 }
 
@@ -407,7 +467,7 @@ static __global__ void compute_loop_boundary_midpoints(
 
 
 static __global__ void connect_new_vertices_kernel(
-    const uint64_t* edges,
+    const BoundaryEdgeDirection boundary_direction,
     const int* loop_boundaries,
     const int* loop_bound_loop_ids,
     const size_t L,
@@ -418,11 +478,11 @@ static __global__ void connect_new_vertices_kernel(
     if (tid >= L) return;
     int loop_id = loop_bound_loop_ids[tid];
     int loop_boundary = loop_boundaries[tid];
-    uint64_t e = edges[loop_boundary];
-    int e0 = int(e & 0xFFFFFFFF);
-    int e1 = int(e >> 32);
+    // Selected loops have already passed the topology/winding checks. Read
+    // only original faces and traverse their shared edge in reverse.
+    const int2 direction = boundary_direction(loop_boundary);
     int new_v_id = loop_id + V;
-    faces[tid] = {e0, e1, new_v_id};
+    faces[tid] = {direction.y, direction.x, new_v_id};
 }
 
 
@@ -448,12 +508,24 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
         return;
     }
 
-    // Compute loop boundary lengths
+    if (this->vert2face.is_empty() || this->vert2face_offset.is_empty()) {
+        this->get_vertex_face_adjacency();
+    }
+    BoundaryEdgeDirection boundary_direction{
+        this->edges.ptr, this->faces.ptr, this->edge2face_cnt.ptr,
+        this->vert2face.ptr, this->vert2face_offset.ptr
+    };
+
+    // Compute loop boundary lengths and exclude unsupported boundary topology.
     float* cu_loop_boundary_lengths;
     CUDA_CHECK(cudaMalloc(&cu_loop_boundary_lengths, E * sizeof(float)));
     compute_loop_boundary_lengths<<<(E+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE>>>(
         this->vertices.ptr,
-        this->edges.ptr,
+        boundary_direction,
+        this->boundaries.ptr,
+        this->vert2bound.ptr,
+        this->vert2bound_offset.ptr,
+        this->vert_is_manifold.ptr,
         this->loop_boundaries.ptr,
         E,
         cu_loop_boundary_lengths
@@ -505,6 +577,7 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
     CUDA_CHECK(cudaGetLastError());
     int *cu_new_loop_boundaries_cnt, *cu_new_num_bound_loops;
     CUDA_CHECK(cudaMalloc(&cu_new_loop_boundaries_cnt, (L+1) * sizeof(int)));
+    CUDA_CHECK(cudaMemset(cu_new_loop_boundaries_cnt, 0, (L+1) * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&cu_new_num_bound_loops, sizeof(int)));
     temp_storage_bytes = 0;
     CUDA_CHECK(cub::DeviceSelect::Flagged(
@@ -673,8 +746,11 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
     );
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaFree(cu_new_vertices));
+    // extend() may have reallocated faces; keep the direction lookup on the
+    // preserved original prefix of the new buffer.
+    boundary_direction.faces = this->faces.ptr;
     connect_new_vertices_kernel<<<(new_num_loop_boundaries+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE>>>(
-        this->edges.ptr,
+        boundary_direction,
         cu_new_loop_boundaries,
         cu_new_loop_bound_loop_ids,
         new_num_loop_boundaries,

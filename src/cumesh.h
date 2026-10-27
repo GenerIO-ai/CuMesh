@@ -386,7 +386,8 @@ public:
     void normalize(float min_area_abs, float min_area_rel, int iterations, bool verbose=false);
 
     /**
-     * Fill holes.
+     * Fill consistently directed, manifold boundary loops without changing
+     * existing faces. Ambiguous or invalid loops are skipped.
      * This function requires:
      * - loop_boundaries
      * - loop_boundaries_offset

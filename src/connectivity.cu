@@ -111,7 +111,8 @@ static __global__ void expand_edges_kernel(
     int base = tid * 3;
     int3 f = faces[tid];
     
-    // expand edges
+    // Canonical undirected keys for deduplication; face-edge direction must be
+    // recovered from faces, since sorting the endpoints discards winding.
     edges[base + 0] = ((uint64_t)min(f.x, f.y) << 32) | max(f.x, f.y);
     edges[base + 1] = ((uint64_t)min(f.y, f.z) << 32) | max(f.y, f.z);
     edges[base + 2] = ((uint64_t)min(f.z, f.x) << 32) | max(f.z, f.x);
@@ -144,7 +145,8 @@ void CuMesh::get_edges() {
     // unique edges
     int* num_edges;
     CUDA_CHECK(cudaMalloc(&num_edges, sizeof(int)));
-    this->edge2face_cnt.resize(F * 3);
+    // Edge-face adjacency scans E + 1 entries to include its final offset.
+    this->edge2face_cnt.resize(F * 3 + 1);
     CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
         nullptr, temp_storage_bytes,
         reinterpret_cast<uint64_t*>(this->temp_storage.ptr), this->edges.ptr, this->edge2face_cnt.ptr, num_edges,
@@ -158,6 +160,7 @@ void CuMesh::get_edges() {
     ));
     CUDA_CHECK(cudaMemcpy(&this->edges.size, num_edges, sizeof(int), cudaMemcpyDeviceToHost));
     this->edge2face_cnt.size = this->edges.size;
+    CUDA_CHECK(cudaMemset(this->edge2face_cnt.ptr + this->edges.size, 0, sizeof(int)));
     CUDA_CHECK(cudaFree(num_edges));
 }
 
