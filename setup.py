@@ -11,6 +11,7 @@ import platform
 from pathlib import Path
 
 from setuptools import find_packages, setup
+import torch
 from torch.utils.cpp_extension import (
     BuildExtension,
     CppExtension,
@@ -23,6 +24,12 @@ from torch.utils.cpp_extension import (
 ROOT = Path(__file__).resolve().parent
 BUILD_TARGET = os.environ.get("BUILD_TARGET", "auto")
 IS_WINDOWS = platform.system() == "Windows"
+
+# Source builds retain the existing dependency range. CI selects and records an
+# exact Torch build, including its CUDA local version, just like nvdiffrast.
+BUILD_TORCH = os.environ.get("CUMESH_BUILD_TORCH")
+if BUILD_TORCH and torch.__version__ != BUILD_TORCH:
+    raise RuntimeError(f"Requested Torch {BUILD_TORCH}, found {torch.__version__}")
 
 if BUILD_TARGET == "auto":
     IS_HIP = bool(IS_HIP_EXTENSION)
@@ -150,8 +157,13 @@ ext_modules = [
 
 setup(
     name="cumesh",
-    version="0.9.4",
     packages=find_packages(include=["cumesh", "cumesh.*"]),
+    install_requires=[
+        "numpy>=1.24",
+        "scipy>=1.14.1",
+        "tqdm",
+        f"torch=={BUILD_TORCH}" if BUILD_TORCH else "torch>=2.5.1",
+    ],
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},
     include_package_data=True,

@@ -1,35 +1,61 @@
 name: Build & Release Wheels (CUDA)
 
 on:
+  pull_request:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  TORCH_VERSION: "2.5.1"
-  PYTORCH_INDEX_URL: "https://download.pytorch.org/whl/cu124"
-  CUDA_IMAGE: "nvidia/cuda:12.4.1-devel-ubuntu22.04"
   GIT_TERMINAL_PROMPT: "0"
   PIP_NO_INPUT: "1"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
+  check-build-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install 'setuptools>=64' wheel packaging pyyaml
+      - run: python -m unittest discover -s tests -p test_build_stack.py -v
+      - run: bash -n ci/build_linux.sh
+
   build-wheels:
+    needs: check-build-config
     name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            python-version: "3.10"
+          - python: "3.10"
             target: linux_310
-          - os: ubuntu-latest
-            python-version: "3.11"
+            torch: "2.5.1+cu124"
+            cuda: "12.4"
+            image: nvidia/cuda:12.4.1-devel-ubuntu22.04
+            arch: "8.0;8.6;8.9;9.0+PTX"
+            index: https://download.pytorch.org/whl/cu124
+          - python: "3.11"
             target: linux_311
+            torch: "2.5.1+cu124"
+            cuda: "12.4"
+            image: nvidia/cuda:12.4.1-devel-ubuntu22.04
+            arch: "8.0;8.6;8.9;9.0+PTX"
+            index: https://download.pytorch.org/whl/cu124
+          - python: "3.12"
+            target: linux_312_torch2121_cu130
+            torch: "2.12.1+cu130"
+            cuda: "13.0"
+            image: pytorch/pytorch:2.12.1-cuda13.0-cudnn9-devel
+            arch: "8.6;8.9"
+            index: https://download.pytorch.org/whl/cu130
 
     steps:
       - name: Checkout
@@ -37,80 +63,50 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Build wheel inside CUDA container
+      - name: Check release tag matches package version
+        if: startsWith(github.ref, 'refs/tags/')
         env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 -c 'import os, tomllib; assert os.environ["RELEASE_TAG"] == "v" + tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]'
+
+      - name: Build and clean-install wheel inside CUDA container
+        env:
+          BUILD_IMAGE: ${{ matrix.image }}
+          BUILD_PYTHON: ${{ matrix.python }}
+          CUMESH_BUILD_TORCH: ${{ matrix.torch }}
+          BUILD_CUDA: ${{ matrix.cuda }}
+          TORCH_CUDA_ARCH_LIST: ${{ matrix.arch }}
+          TORCH_INDEX: ${{ matrix.index }}
         run: |
           set -euo pipefail
           mkdir -p dist
-
-          docker run --rm \
+          docker pull --platform linux/amd64 "$BUILD_IMAGE"
+          docker image inspect "$BUILD_IMAGE" --format '{{json .RepoDigests}}'
+          docker run --rm --platform linux/amd64 \
             -v "${PWD}:/src" -w /src \
-            -e TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0+PTX" \
+            -e BUILD_PYTHON -e CUMESH_BUILD_TORCH -e BUILD_CUDA \
+            -e TORCH_CUDA_ARCH_LIST -e TORCH_INDEX \
             -e CUDA_HOME=/usr/local/cuda \
-            -e TORCH_VERSION="${TORCH_VERSION}" \
-            -e PYTORCH_INDEX_URL="${PYTORCH_INDEX_URL}" \
-            -e PYTHON_VERSION="${PYTHON_VERSION}" \
-            -e GIT_TERMINAL_PROMPT="${GIT_TERMINAL_PROMPT}" \
-            -e PIP_NO_INPUT="${PIP_NO_INPUT}" \
-            -e PIP_DISABLE_PIP_VERSION_CHECK="${PIP_DISABLE_PIP_VERSION_CHECK}" \
-            -e DEBIAN_FRONTEND=noninteractive \
-            -e TZ=Etc/UTC \
-            "${CUDA_IMAGE}" \
-              bash -lc '
-                set -euo pipefail
+            -e GIT_TERMINAL_PROMPT -e PIP_NO_INPUT -e PIP_DISABLE_PIP_VERSION_CHECK \
+            "$BUILD_IMAGE" bash /src/ci/build_linux.sh
 
-                export DEBIAN_FRONTEND=noninteractive
-                export TZ=Etc/UTC
-
-                apt-get update
-                apt-get install -y --no-install-recommends \
-                  ca-certificates curl \
-                  software-properties-common \
-                  git build-essential ninja-build cmake libeigen3-dev
-
-                add-apt-repository -y ppa:deadsnakes/ppa
-                apt-get update
-                apt-get install -y --no-install-recommends \
-                  "python${PYTHON_VERSION}" \
-                  "python${PYTHON_VERSION}-dev" \
-                  "python${PYTHON_VERSION}-venv" \
-                  "python${PYTHON_VERSION}-distutils" \
-                  python3-pip
-
-                PYBIN="python${PYTHON_VERSION}"
-                VENV_DIR=".venv-${PYBIN}"
-
-                rm -rf build/ .eggs/ *.egg-info || true
-                rm -rf "$VENV_DIR" || true
-
-                "$PYBIN" -m venv "$VENV_DIR"
-                . "$VENV_DIR/bin/activate"
-
-                python -m pip --version
-                python -m pip install -U pip setuptools wheel
-                python -m pip install "torch==${TORCH_VERSION}" --index-url "${PYTORCH_INDEX_URL}"
-                python -c "import torch; print(torch.__version__); print(torch.version.cuda)"
-
-                export EIGEN3_INCLUDE_DIR=/usr/include/eigen3
-                test -f "$EIGEN3_INCLUDE_DIR/Eigen/Core"
-                python -m pip wheel . -w /src/dist --no-build-isolation --no-deps -v
-
-                deactivate
-                ls -lah dist
-              '
-
-      - name: Upload wheel artifact
+      - name: Upload wheel artifact and stack manifest
         uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.target }}
-          path: dist/cumesh*.whl
+          path: |
+            dist/cumesh*.whl
+            dist/cumesh*.stack.json
           if-no-files-found: error
 
   release:
+    if: startsWith(github.ref, 'refs/tags/')
     name: Publish Release Assets
     needs: build-wheels
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download wheel artifacts
         uses: actions/download-artifact@v4
@@ -125,5 +121,7 @@ jobs:
       - name: Upload wheels to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/cumesh*.whl
+          files: |
+            dist/cumesh*.whl
+            dist/cumesh*.stack.json
           generate_release_notes: true

@@ -16,14 +16,21 @@ The published wheel contains the three native modules used by CuMesh:
 Installing a published wheel only unpacks these platform-specific binaries. It does not
 invoke a compiler, NVCC, Ninja, or `setup.py`.
 
-The supported release matrix is:
+The Linux x86-64 release wheel matrix is:
 
-| Component | Supported configuration |
-| --- | --- |
-| Python | CPython 3.10, 3.11, and 3.12 |
-| Platforms | Linux x86-64 and Windows x86-64 |
-| PyTorch | 2.5.1 with the CUDA 12.4 distribution |
-| GPU architectures | Set at build time with `TORCH_CUDA_ARCH_LIST` |
+| Python / wheel tag | PyTorch dependency | CUDA toolkit / development image | GPU architectures |
+| --- | --- | --- | --- |
+| 3.10 / `cp310` | `torch==2.5.1+cu124` | 12.4 / `nvidia/cuda:12.4.1-devel-ubuntu22.04` | `8.0;8.6;8.9;9.0+PTX` |
+| 3.11 / `cp311` | `torch==2.5.1+cu124` | 12.4 / `nvidia/cuda:12.4.1-devel-ubuntu22.04` | `8.0;8.6;8.9;9.0+PTX` |
+| 3.12 / `cp312` | `torch==2.12.1+cu130` | 13.0 / `pytorch/pytorch:2.12.1-cuda13.0-cudnn9-devel` | `8.6;8.9` |
+
+The existing Python 3.10 and 3.11 stacks are retained. The Python 3.12 stack follows
+the sibling nvdiffrast repository's Torch 2.12.1/CUDA 13.0 build. Wheel tags select
+Python and platform; exact Torch requirements in `METADATA` select the Torch/CUDA ABI.
+Each wheel has a separate filename and a `.stack.json` containing its stack,
+architectures and SHA-256 digest. These are native `linux_x86_64` wheels; they are
+not audited manylinux wheels. Use Linux userspace compatible with the build image.
+Windows source builds remain available through `setup.py`; CI builds Linux wheels.
 
 The source retains the existing HIP/ROCm switch, but that path is not covered by this
 repository's tests. macOS is not supported because the CuMesh and cuBVH extensions require
@@ -35,10 +42,23 @@ Install a matching CUDA-enabled PyTorch release, then install the CuMesh wheel a
 runtime dependencies:
 
 ```bash
-python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu124
-python -m pip install numpy scipy tqdm 
-python -m pip install cumesh-0.9.1-<platform>.whl
+python -m pip install 'torch==2.5.1+cu124' --index-url https://download.pytorch.org/whl/cu124
+# Python 3.11 example; select cp310 instead for Python 3.10.
+python -m pip install /path/to/cumesh-0.9.5-cp311-cp311-linux_x86_64.whl
+python -m pip check
 ```
+
+For Python 3.12, select the separate CUDA 13.0 wheel:
+
+```bash
+python -m pip install 'torch==2.12.1+cu130' --index-url https://download.pytorch.org/whl/cu130
+python -m pip install /path/to/cumesh-0.9.5-cp312-cp312-linux_x86_64.whl
+python -m pip check
+```
+
+The wheel paths above identify expected build outputs; build or download the matching
+artifact before installing. The CUDA-enabled Torch dependency must first be installed
+from its matching official index, since wheel metadata cannot configure pip indexes.
 
 The compiled extension is linked against the PyTorch C++ ABI selected by the build's
 PyTorch installation. Consumers should use the same PyTorch release and a compatible CUDA
@@ -47,7 +67,8 @@ runtime.
 ## Building a wheel from source
 
 Source builds are intended for package maintainers and require a CUDA-enabled PyTorch
-installation, CUDA Toolkit 12.4, a C++ compiler, and Eigen 3 headers. If Eigen is not
+installation, the matching CUDA toolkit (12.4 or 13.0 for the release stacks), a C++
+compiler supported by that toolkit and Torch, and Eigen 3 headers. If Eigen is not
 available in the selected PyTorch include tree, set `EIGEN3_INCLUDE_DIR` to the directory
 containing the `Eigen/` folder.
 
@@ -72,8 +93,47 @@ python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist
 
 Build once for each target platform and CUDA architecture set. The `--no-build-isolation`
 flag is intentional: it makes the explicitly installed PyTorch version the one used for the
-extension ABI. Standard PEP 517 isolation remains possible, but it uses the exact build
-requirements declared in `pyproject.toml`.
+extension ABI. Torch is not included in the isolated PEP 517 build requirements;
+install it first and use `--no-build-isolation`. The existing C++17 compiler flags
+are retained for all three native modules.
+
+Source builds retain `torch>=2.5.1`. To build a wheel with the exact dependency
+metadata used by CI, set `CUMESH_BUILD_TORCH` to the installed Torch version,
+including its CUDA suffix. A different installed version fails before compilation:
+
+```bash
+# In Python 3.12 with CUDA Toolkit 13.0 and Eigen installed:
+python -m pip install 'torch==2.12.1+cu130' --index-url https://download.pytorch.org/whl/cu130
+export CUMESH_BUILD_TORCH=2.12.1+cu130
+export TORCH_CUDA_ARCH_LIST='8.6;8.9'
+python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist-cu130
+```
+
+Use a fresh checkout/build directory when switching Torch/CUDA stacks so compiled
+objects and egg-info are not reused. Keep `pyproject.toml` as the authoritative
+package version; release tags must match it.
+
+### Release build checks
+
+`.github/workflows/main.yml` runs all three stacks independently on pull requests,
+manual dispatches and version tags. Existing artifact names `wheel-linux_310` and
+`wheel-linux_311` are preserved; the added artifact is
+`wheel-linux_312_torch2121_cu130`. Only version tags publish release assets.
+
+`ci/build_linux.sh` uses fresh source and virtual environments, verifies Python,
+Torch, Torch CUDA, NVCC and target architectures, builds one wheel, validates its
+filename and internal metadata, then installs it into a second clean environment.
+`pip check` and imports of all three native modules run outside the checkout with
+JIT compilation disabled. The wheel and stack manifest are uploaded after these
+checks pass. GPU geometry execution still needs validation on a CUDA-capable host.
+
+Packaging regressions can run without Torch or CUDA:
+
+```bash
+python -m pip install 'setuptools>=64' wheel packaging pyyaml 'tomli; python_version < "3.11"'
+python -m unittest discover -s tests -p test_build_stack.py -v
+bash -n ci/build_linux.sh
+```
 
 ## Clean-environment validation
 
@@ -82,7 +142,7 @@ On a clean CUDA-capable machine with the documented PyTorch runtime:
 ```bash
 python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu124
 python -m pip install numpy scipy tqdm
-python -m pip install --no-deps dist/cumesh-0.9.1-*.whl
+python -m pip install --no-deps dist/cumesh-0.9.5-cp311-cp311-linux_x86_64.whl
 python -c "import cumesh; import cumesh._C, cumesh._cubvh, cumesh._cumesh_xatlas; print(cumesh.__version__)"
 python -m unittest discover -s tests -v
 ```
